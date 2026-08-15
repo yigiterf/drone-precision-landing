@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .venv/
 *.log
+
+# Kişisel öğrenme/pratik dosyaları -- GitHub'a pushlanmıyor, sadece yerelde kalıyor
+01_takeoff_goto.py
+hareket_kontrolu.py
