@@ -1,0 +1,25 @@
+{
+  "kamera": {
+    "horizontal_fov_rad": 1.2,
+    "genislik": 640,
+    "yukseklik": 480,
+    "topic": "/iris/camera/image_raw"
+  },
+  "aruco": {
+    "sozluk": "DICT_6X6_250",
+    "oncelikli_id_listesi": [1, 0],
+    "marker_boyutlari_m": {
+      "0": 0.50,
+      "1": 0.10
+    }
+  },
+  "mavlink": {
+    "baglanti_adresi": "udp:127.0.0.1:14551",
+    "gonderim_hizi_hz": 10,
+    "tespit_gecerlilik_sn": 1.0
+  },
+  "kalibrasyon": {
+    "x_isareti": 1,
+    "y_isareti": 1
+  }
+}

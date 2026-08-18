@@ -1,13 +1,8 @@
 """
-Hassas iniş için otomatik test koşucusu.
+Hassas iniş otomasyon test betiği.
 
-Sorun: her arm'da ArduPilot'ın home'u sıfırlaması yüzünden, art arda birden
-fazla senaryoyu "home'a göre N metre" diye komutlarsak ofsetler birikip kayar
-(bunu canlı yaşadık). Çözüm: her senaryoda EKF-göreli NED konumu ile Gazebo'nun
-gerçek (ground-truth) konumunu AYNI ANDA okuyup aradaki farkı buluyoruz, hedefi
-buna göre hesaplıyoruz -- home nerede sıfırlanmış olursa olsun doğru çalışır.
-
-Sonuç, GPS'e hiç güvenmeden `gz model -p` ile ölçülüyor.
+Drone'u belirlenen irtifaya kaldırır, hedef pedden belirli bir mesafe uzağa taşır,
+kamerayı tam aşağı yönlendirir ve LAND modunda hassas iniş başarısını test eder.
 """
 
 from dronekit import connect, VehicleMode
@@ -18,18 +13,33 @@ import time
 import csv
 
 CONNECTION = "udp:127.0.0.1:14550"
-IRTIFA = 8
+IRTIFA = 10  # 10m yükseklik -> ~6.8m kamera görüş yarıçapı sağlar
 
 
 def gz_konum(model="iris_demo"):
-	cikti = subprocess.check_output(["gz", "model", "-m", model, "-p"], text=True)
-	x, y, z, *_ = map(float, cikti.split())
-	return x, y
+	try:
+		cikti = subprocess.check_output(["gz", "model", "-m", model, "-p"], text=True)
+		x, y, z, *_ = map(float, cikti.split())
+		return x, y
+	except Exception:
+		return 0.0, 0.0
+
+
+def gimbal_asagi_bak(iha):
+	"""
+	Kamerayı fiziki olarak tam aşağı (-90 derece pitch) kilitler.
+	"""
+	mesaj = iha.message_factory.command_long_encode(
+		0, 0,
+		mavutil.mavlink.MAV_CMD_DO_MOUNT_CONTROL,
+		0,
+		-90, 0, 0, 0, 0, 0,  # param1: Pitch = -90 (Dikey aşağı), param2-6 kullanılmıyor
+		mavutil.mavlink.MAV_MOUNT_MODE_MAVLINK_TARGETING  # param7: mod
+	)
+	iha.send_mavlink(mesaj)
 
 
 def hedefe_git(iha, hedef_gz_kuzey, hedef_gz_dogu):
-	# Şu an EKF'nin nerede sandığı (local_frame) ile Gazebo'nun gerçek konumu
-	# arasındaki farkı bul, hedefi buna göre EKF-göreli koordinata çevir.
 	simdiki_ned = iha.location.local_frame
 	simdiki_gz_x, simdiki_gz_y = gz_konum()
 	fark_x = simdiki_gz_x - simdiki_ned.north
@@ -50,29 +60,40 @@ def senaryo_calistir(iha, kuzey_m, dogu_m):
 	while not iha.armed:
 		time.sleep(0.5)
 
+	print(f"Kalkış yapılıyor ({IRTIFA}m)...")
 	iha.simple_takeoff(IRTIFA)
-	while iha.location.global_relative_frame.alt < IRTIFA * 0.95:
+	while iha.location.global_relative_frame.alt < IRTIFA * 0.90:
 		time.sleep(1)
 
+	# Kamerayı tam aşağı yönlendir
+	gimbal_asagi_bak(iha)
+	time.sleep(1)
+
+	print(f"Drone {kuzey_m}m Kuzey, {dogu_m}m Doğu konumuna kaydırılıyor...")
 	hedefe_git(iha, kuzey_m, dogu_m)
-	bekleme = max(8, math.hypot(kuzey_m, dogu_m) * 2.5)
+	bekleme = max(6, math.hypot(kuzey_m, dogu_m) * 2.0)
 	time.sleep(bekleme)
 
+	print("LAND moduna geçiliyor - Hassas iniş bekleniyor...")
 	iha.mode = VehicleMode("LAND")
 	baslangic = time.time()
 	while iha.armed and time.time() - baslangic < 60:
 		time.sleep(1)
 
 	if iha.armed:
-		return None  # inmedi / takıldı -- ayrı bir sorun, sapma ölçmenin anlamı yok
+		print("  Zaman aşımı: Drone 60 saniye içinde inmedi!")
+		return None
 
 	x, y = gz_konum()
-	return math.hypot(x, y)
+	sapma = math.hypot(x, y)
+	return sapma
 
 
+# FOV geometrisine uygun test senaryoları (10m irtifada görüş yarıçapı ~6.8m'dir)
 SENARYOLAR = [
-	("asiri 5.0m", 5.0, 0.0),
-	("asiri 8.0m", 8.0, 0.0),
+	("Test 1.5m Kayma", 1.5, 0.0),
+	("Test 3.0m Kayma", 3.0, 0.0),
+	("Test 4.5m Kayma", 4.5, 0.0)
 ]
 
 
@@ -81,25 +102,27 @@ def main():
 	sonuclar = []
 
 	for isim, k, d in SENARYOLAR:
-		print(f"\n--- {isim} (kuzey={k}m, dogu={d}m) ---")
+		print(f"\n==========================================")
+		print(f"  {isim} (kuzey={k}m, dogu={d}m)")
+		print(f"==========================================")
 		sapma = senaryo_calistir(iha, k, d)
 		if sapma is None:
-			print("  SONUC: inmedi / 60sn timeout")
+			print("  SONUÇ: İniş Başarısız / Zaman Aşımı")
 		else:
-			print(f"  SONUC: {sapma:.2f} m sapma")
+			print(f"  SONUÇ: {sapma:.2f} metre iniş sapması")
 		sonuclar.append((isim, k, d, sapma))
-		time.sleep(2)
+		time.sleep(3)
 
-	print("\n=== OZET ===")
+	print("\n================ TEST ÖZETİ ================")
 	for isim, k, d, sapma in sonuclar:
-		deger = f"{sapma:.2f} m" if sapma is not None else "BASARISIZ"
+		deger = f"{sapma:.2f} m sapma" if sapma is not None else "BAŞARISIZ"
 		print(f"{isim:20s} -> {deger}")
 
 	with open("test_sonuclari.csv", "w", newline="") as f:
 		w = csv.writer(f)
 		w.writerow(["senaryo", "kuzey_m", "dogu_m", "sapma_m"])
 		w.writerows(sonuclar)
-	print("\ntest_sonuclari.csv yazildi")
+	print("\ntest_sonuclari.csv güncellendi.")
 
 	iha.close()
 

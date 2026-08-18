@@ -1,108 +1,158 @@
 """
-ROS 2 tarafı: Gazebo'daki kameranın yayınladığı görüntüyü dinler, OpenCV
-formatına çevirir, aruco_tespit.py'deki saf mantığa gönderir, sonucu da
-landing_target_gonder.py üzerinden ArduPilot'a MAVLink ile bildirir.
+ROS 2 / Gazebo Kamera Dinleyici ve Hassas İniş Orkestratörü.
 
-Bu dosya "orkestra şefi" -- ROS, görüntü işleme ve MAVLink modüllerini bir
-araya getiriyor ama her birinin kendi mantığına karışmıyor.
+1. config.json dosyasından yapılandırmayı okur.
+2. Gazebo kamerasını (/iris/camera/image_raw) dinler.
+3. aruco_tespit.py ile 2D/3D marker tespiti yapar.
+4. landing_target_gonder.py ile MAVLink LANDING_TARGET paketini ArduPilot'a iletir.
+5. ROS 2 ortamına /precision_landing/status konusunu yayınlayarak ana projenin
+   durum takibi yapmasını sağlar ("SEARCHING", "TRACKING", "LOST").
 """
 
+import json
+import os
 import time
 
+import cv2
+from cv_bridge import CvBridge
+from dronekit import connect
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
-from cv_bridge import CvBridge
-import cv2
-from dronekit import connect
+from std_msgs.msg import String
 
 from aruco_tespit import ArucoDedektor
 from landing_target_gonder import aci_hesapla, landing_target_gonder
 
-YATAY_FOV_RAD = 1.2  # gimbal_small_2d/model.sdf'teki <horizontal_fov> ile AYNI olmalı
-TESPIT_GECERLILIK_SN = 1.0  # bu süreden eski bir tespiti artık göndermiyoruz (bayat veri tehlikeli)
+
+def config_yukle():
+	varsayilan = {
+		"kamera": {"horizontal_fov_rad": 1.2, "genislik": 640, "yukseklik": 480, "topic": "/iris/camera/image_raw"},
+		"aruco": {"sozluk": "DICT_6X6_250", "oncelikli_id_listesi": [1, 0], "marker_boyutlari_m": {"0": 0.50, "1": 0.10}},
+		"mavlink": {"baglanti_adresi": "udp:127.0.0.1:14551", "gonderim_hizi_hz": 10, "tespit_gecerlilik_sn": 1.0},
+		"kalibrasyon": {"x_isareti": 1, "y_isareti": 1}
+	}
+	config_yolu = os.path.join(os.path.dirname(__file__), "config.json")
+	if os.path.exists(config_yolu):
+		try:
+			with open(config_yolu, "r", encoding="utf-8") as f:
+				veri = json.load(f)
+				return veri
+		except Exception as e:
+			print(f"config.json okuma hatası, varsayılanlar kullanılacak: {e}")
+	return varsayilan
 
 
 class KameraDinleyici(Node):
 	def __init__(self):
 		super().__init__('kamera_dinleyici')
+		self.config = config_yukle()
 		self.bridge = CvBridge()
-		self.dedektor = ArucoDedektor()
-		# 14551: hareket_kontrolu.py / 01_takeoff_goto.py'nin kullandığı 14550'den
-		# AYRI bir port -- start_sitl.sh artık iki --out ile iki port açıyor.
-		self.iha = connect("udp:127.0.0.1:14551", wait_ready=True)
 
-		# En son tespiti burada saklıyoruz; görüntü her geldiğinde güncelleniyor,
-		# ayrı bir zamanlayıcı bunu okuyup MAVLink mesajına çeviriyor. İkisini
-		# aynı fonksiyonda yapmıyoruz çünkü kamera 10Hz'de, MAVLink'e daha
-		# sık/az sıklıkta göndermek isteyebiliriz -- ayırınca ikisi bağımsız.
-		self.son_ofset = None
-		self.son_goruntu_genislik = None
+		# ArUco Dedektör İlklendirme
+		aruco_cfg = self.config["aruco"]
+		self.dedektor = ArucoDedektor(
+			sozluk_adi=aruco_cfg.get("sozluk", "DICT_6X6_250"),
+			oncelikli_id_listesi=aruco_cfg.get("oncelikli_id_listesi", [1, 0]),
+			marker_boyutlari_m=aruco_cfg.get("marker_boyutlari_m", {0: 0.50, 1: 0.10})
+		)
+
+		# MAVLink Bağlantısı
+		mav_cfg = self.config["mavlink"]
+		self.iha = connect(mav_cfg.get("baglanti_adresi", "udp:127.0.0.1:14551"), wait_ready=True)
+
+		# Takip durumu değişkenleri
+		self.son_tespit = None
+		self.son_goruntu_genislik = self.config["kamera"]["genislik"]
 		self.son_tespit_zamani = 0.0
 
-		self.create_subscription(Image, '/iris/camera/image_raw', self.goruntu_geldi, 10)
-		self.create_timer(0.1, self.landing_target_dongusu)  # 10 Hz
+		# ROS 2 Abonelikleri ve Yayıncıları (Publisher & Subscriber)
+		kamera_topic = self.config["kamera"].get("topic", "/iris/camera/image_raw")
+		self.create_subscription(Image, kamera_topic, self.goruntu_geldi, 10)
+		self.durum_yayinlayici = self.create_publisher(String, '/precision_landing/status', 10)
+
+		# MAVLink Gönderim Zamanlayıcısı
+		hiz_hz = mav_cfg.get("gonderim_hizi_hz", 10)
+		self.create_timer(1.0 / hiz_hz, self.landing_target_dongusu)
 
 		self._plnd_kontrol_et()
-
-		self.get_logger().info('Kamera dinleyici başladı, /iris/camera/image_raw bekleniyor...')
+		self.get_logger().info(f'Kamera dinleyici aktif. Dinlenen Topic: {kamera_topic}')
 
 	def _plnd_kontrol_et(self):
-		# Bu modül LANDING_TARGET gönderiyor ama ArduPilot'ın bunu gerçekten
-		# KULLANMASI için PLND_ENABLED=1 ve PLND_TYPE=1 (MAVLink) olması lazım
-		# (kaynak: AC_PrecLand.cpp -- 0:None, 1:MAVLink, 2:IRLock, 3:SITL_Gazebo, 4:SITL).
-		# Bunlar uçuş kontrolcüsü ayarı, normalde navigasyon tarafının işi --
-		# biz burada SADECE okuyup uyarıyoruz, sessizce değiştirmiyoruz. Böyle
-		# olması gerekirken böyle değilse mesajlarımız sessizce yok sayılır.
 		enabled = self.iha.parameters.get('PLND_ENABLED')
 		plnd_type = self.iha.parameters.get('PLND_TYPE')
 		if enabled != 1 or plnd_type != 1:
 			self.get_logger().warn(
-				f"PLND_ENABLED={enabled}, PLND_TYPE={plnd_type} -- hassas iniş KAPALI "
-				f"ya da yanlış tipte. LANDING_TARGET mesajları gönderilecek ama "
-				f"ArduPilot muhtemelen yok sayacak. plnd_ayarla.py ile düzelt.")
+				f"PLND_ENABLED={enabled}, PLND_TYPE={plnd_type} -- Hassas iniş aktif değil! "
+				f"plnd_ayarla.py betiğini çalıştırın.")
 		else:
-			self.get_logger().info("PLND_ENABLED=1, PLND_TYPE=1 (MAVLink) -- hassas iniş aktif.")
+			self.get_logger().info("PLND_ENABLED=1, PLND_TYPE=1 (MAVLink) -- Hassas iniş aktif.")
 
 	def goruntu_geldi(self, msg):
 		try:
 			goruntu = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-			sonuc = self.dedektor.tespit_et(goruntu)
+			fov_rad = self.config["kamera"].get("horizontal_fov_rad", 1.2)
+			sonuc = self.dedektor.tespit_et(goruntu, fov_rad=fov_rad)
+
+			durum_msg = String()
 
 			if sonuc is not None:
-				ofset_x, ofset_y = self.dedektor.merkeze_gore_ofset(goruntu, sonuc['merkez_piksel'])
-				self.son_ofset = (ofset_x, ofset_y)
+				self.son_tespit = sonuc
 				self.son_goruntu_genislik = goruntu.shape[1]
 				self.son_tespit_zamani = time.time()
 
-				self.get_logger().info(
-					f"Marker id={sonuc['id']} ofset=({ofset_x:.0f}px, {ofset_y:.0f}px)")
-				cv2.aruco.drawDetectedMarkers(goruntu, [sonuc['koseler'].reshape(1, 4, 2)])
-			else:
-				self.get_logger().info('Marker görünmüyor', throttle_duration_sec=1.0)
+				durum_msg.data = f"TRACKING_ID_{sonuc['id']}"
 
-			cv2.imshow('Drone Kamerasi', goruntu)
+				# Görsel Bilgi Ekranı (Debug Overlay)
+				ofset_x, ofset_y = sonuc['ofset_piksel']
+				cv2.aruco.drawDetectedMarkers(goruntu, [sonuc['koseler'].reshape(1, 4, 2)])
+
+				pose = sonuc.get("pose_3d")
+				if pose:
+					bilgi_metni = f"ID:{sonuc['id']} Dist:{pose['mesafe_m']:.2f}m (Z:{pose['z_m']:.2f}m)"
+				else:
+					bilgi_metni = f"ID:{sonuc['id']} Offset:({ofset_x:.0f}px, {ofset_y:.0f}px)"
+
+				cv2.putText(goruntu, bilgi_metni, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+				self.get_logger().info(bilgi_metni, throttle_duration_sec=1.0)
+			else:
+				durum_msg.data = "SEARCHING"
+				self.get_logger().info('Marker aranıyor...', throttle_duration_sec=2.0)
+
+			self.durum_yayinlayici.publish(durum_msg)
+			cv2.imshow('Drone Kamerasi - Hassas Inis', goruntu)
 			cv2.waitKey(1)
 		except Exception as e:
-			# Tek bozuk kare/mesaj yüzünden bütün node çökmesin -- hatayı
-			# logla, bir sonraki karede devam et. Node'un uçuş sırasında
-			# hiç uyarı vermeden sessizce ölmesi çok daha kötü bir senaryo.
 			self.get_logger().error(f"goruntu_geldi hata: {e}")
 
 	def landing_target_dongusu(self):
-		if self.son_ofset is None:
+		if self.son_tespit is None:
 			return
-		if time.time() - self.son_tespit_zamani > TESPIT_GECERLILIK_SN:
-			return  # tespit bayatladı (marker artık görünmüyor), gönderme
+
+		gecerlilik_sn = self.config["mavlink"].get("tespit_gecerlilik_sn", 1.0)
+		if time.time() - self.son_tespit_zamani > gecerlilik_sn:
+			durum_msg = String()
+			durum_msg.data = "LOST"
+			self.durum_yayinlayici.publish(durum_msg)
+			return
 
 		try:
+			fov_rad = self.config["kamera"].get("horizontal_fov_rad", 1.2)
+			kalib = self.config.get("kalibrasyon", {})
+			x_isareti = kalib.get("x_isareti", 1)
+			y_isareti = kalib.get("y_isareti", 1)
+
+			ofset_x, ofset_y = self.son_tespit['ofset_piksel']
 			angle_x, angle_y = aci_hesapla(
-				self.son_ofset[0], self.son_ofset[1],
-				self.son_goruntu_genislik, YATAY_FOV_RAD)
-			self.get_logger().info(
-				f"LANDING_TARGET gönderiliyor: angle_x={angle_x:.3f} rad, angle_y={angle_y:.3f} rad",
-				throttle_duration_sec=1.0)
-			landing_target_gonder(self.iha, angle_x, angle_y)
+				ofset_x, ofset_y, self.son_goruntu_genislik, fov_rad, x_isareti, y_isareti
+			)
+
+			distance_m = 0.0
+			if self.son_tespit.get("pose_3d"):
+				distance_m = self.son_tespit["pose_3d"]["mesafe_m"]
+
+			target_id = self.son_tespit["id"]
+			landing_target_gonder(self.iha, angle_x, angle_y, distance_m=distance_m, target_num=target_id)
 		except Exception as e:
 			self.get_logger().error(f"landing_target_dongusu hata: {e}")
 
@@ -110,9 +160,13 @@ class KameraDinleyici(Node):
 def main():
 	rclpy.init()
 	node = KameraDinleyici()
-	rclpy.spin(node)
-	node.destroy_node()
-	rclpy.shutdown()
+	try:
+		rclpy.spin(node)
+	except KeyboardInterrupt:
+		pass
+	finally:
+		node.destroy_node()
+		rclpy.shutdown()
 
 
 if __name__ == '__main__':
